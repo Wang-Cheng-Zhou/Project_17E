@@ -1,0 +1,179 @@
+`timescale 1ns / 1ps
+//-----------------------------------------------------------------------------
+// 模块名称：hillside_phase_controller
+// 功能：最小功率爬山法自适应相位控制器
+// 适配：200MHz时钟 + 20000深度RAM移相模块
+// 核心修改：
+// 1. 相位控制字位宽从13位→15位（匹配RAM的15位地址）
+// 2. 相位参数适配20000深度（0~19999）
+// 3. 振荡逃逸逻辑适配动态半周期（DELAY_HALF）
+// 4. 动态步长切换系数参数化（STEP_SWITCH_COEFF），替代硬编码的4
+//-----------------------------------------------------------------------------
+module hillside_phase_controller
+(
+    input  wire             clk,                // 系统时钟 200MHz
+    input  wire             rst_n,              // 低电平异步复位
+    input  wire [15:0]      SIG_PERIOD_POINT,   // 输入：16位信号周期采样点数（10kHz=20000，40kHz=5000）
+    input  wire [23:0]      avg_power,          // 输入：信号平均功率（来自interf_cancel_power_calc）
+    output reg  [14:0]      phase_ctrl          // 输出：15位相位控制字(0~19999)，匹配RAM地址位宽
+);
+
+//==================== 核心参数配置（适配20000深度RAM）====================
+localparam INIT_PHASE       = 15'd10000;   // 初始相位（20000/2）
+localparam STEP_FAST        = 15'd80;      // 粗调步长（按比例放大，适配20000深度）
+localparam STEP_SLOW        = 15'd10;      // 细调步长（按比例放大，保证调节精度）
+localparam DEAD_ZONE        = 24'd100;     // 功率死区（保持不变）
+localparam MAX_PHASE        = 15'd19999;   // 相位最大值（匹配RAM深度）
+localparam STEP_SWITCH_COEFF= 4;           // 步长切换系数（替代硬编码的4，可灵活调整）
+
+localparam PHASE_QUARTER    = 15'd5000;    // 1/4相位边界值（20000/4）
+localparam PHASE_3QUARTER   = 15'd15000;   // 3/4相位边界值（20000*3/4）
+
+localparam REVERSE_CNT_MAX  = 10'd250;     // 方向反转最大计数（保持不变）
+
+//==================== 内部寄存器定义（位宽适配）====================
+reg  [15:0] DELAY_CNT;                  // 调节间隔计数阈值（16位）
+reg  [15:0] DELAY_HALF;                 // 半周期点数（16位）
+reg  [15:0] delay_cnt;                  // 调节间隔计数器（16位足够，20000<65535）
+reg  [23:0] prev_power;                 // 上一周期功率
+wire        adjust_en;                  // 相位调节使能
+reg  [23:0] power_diff;                 // 功率差值
+reg         prev_dir;                   // 上一次调节方向（1=加相位，0=减相位）
+reg         first_adjust;               // 首次调节标志
+reg  [14:0] next_phase_comb;            // 计算相位值（15位）
+reg  [14:0] step_val;                   // 当前步长（15位）
+reg  [14:0] phase_final;                // 边界修正相位（15位）
+reg  [14:0] esc_phase;                  // 逃逸相位（15位）
+reg  [9:0]  reverse_cnt;                // 方向反转计数器
+reg         osc_escape_en;              // 振荡逃逸使能
+
+//--------------------------- 动态计算派生参数 ---------------------------
+// 同步到时钟域，避免亚稳态，默认值适配10kHz（20000点）
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        DELAY_CNT  <= 16'd20000;  // 默认调节间隔=10kHz一个周期（20000点）
+        DELAY_HALF <= 16'd10000;  // 默认半周期=10000点
+    end else begin
+        DELAY_CNT  <= SIG_PERIOD_POINT;          // DELAY_CNT = 信号周期采样点数
+        DELAY_HALF <= SIG_PERIOD_POINT >> 1;     // DELAY_HALF = 周期点数/2（整数除法）
+    end
+end
+
+//--------------------------- 调节间隔计数器（16位，适配20000）---------------------------
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n)
+        delay_cnt <= 16'd0;
+    else if(delay_cnt == DELAY_CNT)  // 匹配动态计算的DELAY_CNT
+        delay_cnt <= 16'd0;
+    else
+        delay_cnt <= delay_cnt + 1'b1;
+end
+assign adjust_en = (delay_cnt == DELAY_CNT);
+
+//--------------------------- 历史功率锁存 ---------------------------
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        prev_power   <= 24'd0;
+        first_adjust <= 1'b1;
+    end else if(adjust_en) begin
+        prev_power   <= avg_power;
+        first_adjust <= 1'b0;
+    end
+end
+
+//--------------------------- 功率差绝对值计算 ---------------------------
+always @(*) begin
+    power_diff = (avg_power >= prev_power) ? (avg_power - prev_power) : (prev_power - avg_power);
+end
+
+//--------------------------- 动态步长选择（系数参数化）---------------------------
+always @(*) begin
+    if(power_diff > DEAD_ZONE * STEP_SWITCH_COEFF)  // 使用参数替代硬编码的4
+        step_val = STEP_FAST;
+    else
+        step_val = STEP_SLOW;
+end
+
+//--------------------------- 爬山法核心算法（15位相位适配）---------------------------
+always @(*) begin
+    if (first_adjust) begin
+        next_phase_comb = phase_ctrl;
+    end
+    else if(power_diff < DEAD_ZONE) begin
+        next_phase_comb = phase_ctrl;
+    end
+    else if(avg_power < prev_power) begin
+        // 功率降低：保持原方向
+        next_phase_comb = prev_dir ? (phase_ctrl + step_val) : (phase_ctrl - step_val);
+    end
+    else begin
+        // 功率升高：反向调节
+        next_phase_comb = prev_dir ? (phase_ctrl - step_val) : (phase_ctrl + step_val);
+    end
+end
+
+//--------------------------- 相位边界跳转（适配0~19999）---------------------------
+// 19999→5000  0→15000
+always @(*) begin
+    if(next_phase_comb >= MAX_PHASE) begin
+        phase_final = PHASE_QUARTER;
+    end
+    else if(next_phase_comb <= 15'd0) begin
+        phase_final = PHASE_3QUARTER;
+    end
+    else begin
+        phase_final = next_phase_comb;
+    end
+end
+
+//--------------------------- 方向反转计数(振荡检测) ---------------------------
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        reverse_cnt   <= 10'd0;
+        osc_escape_en <= 1'b0;
+    end else if(adjust_en) begin
+        // 功率升高=方向反转，计数+1
+        if(avg_power >= prev_power && power_diff >= DEAD_ZONE) begin
+            reverse_cnt <= reverse_cnt + 1'b1;
+        end else begin
+            reverse_cnt <= 10'd0;  // 无反转时清零，避免误触发
+        end
+        
+        // 达到阈值触发逃逸
+        osc_escape_en <= (reverse_cnt >= REVERSE_CNT_MAX);
+        // 逃逸后清零计数器
+        if(osc_escape_en)
+            reverse_cnt <= 10'd0;
+    end
+end
+
+//--------------------------- 振荡逃逸相位计算（适配15位）---------------------------
+always @(*) begin
+    if(osc_escape_en) begin
+        // 逃逸规则：+半周期，越界则-半周期（DELAY_HALF为16位，截断为15位适配）
+        if(phase_ctrl + DELAY_HALF[14:0] <= MAX_PHASE)
+            esc_phase = phase_ctrl + DELAY_HALF[14:0];
+        else
+            esc_phase = phase_ctrl - DELAY_HALF[14:0];
+    end
+    else begin
+        esc_phase = phase_final; 
+    end
+end
+
+//--------------------------- 相位输出+方向更新 ---------------------------
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        phase_ctrl <= INIT_PHASE;
+        prev_dir    <= 1'b1;
+    end else if(adjust_en) begin
+        phase_ctrl <= esc_phase;
+
+        // 逃逸时不反转方向
+        if(avg_power >= prev_power && power_diff >= DEAD_ZONE && !osc_escape_en) begin
+            prev_dir <= ~prev_dir;
+        end
+    end
+end
+
+endmodule

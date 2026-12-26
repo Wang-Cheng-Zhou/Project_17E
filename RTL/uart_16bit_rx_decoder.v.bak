@@ -1,0 +1,156 @@
+`timescale 1ns/1ns
+// 串口16位数据接收解码模块：
+// 解析4字节帧格式：
+// 0xC7(帧头) → 16位数据[15:8] → 16位数据[7:0] → 0x6D(帧尾)
+// 核心特性：
+// 1. 输出16位并行数据
+// 2. data_valid信号：帧解析完成且帧尾正确时置1（1拍有效）
+// 3. 完全复用原模块逻辑：同步打拍、超时保护、状态机解析
+module uart_16bit_rx_decoder
+#(
+    parameter CLK_FREQ    = 40_000_000,  // 系统时钟40MHz（适配你的系统）
+    parameter UART_BPS    = 115200,      // 串口波特率115200
+    parameter TIMEOUT_CNT = 60_000       // 超时计数阈值(1.5ms，40MHz下)
+)
+(
+    input               clk,            // 系统时钟
+    input               rst_n,          // 异步复位(低有效)
+    input               rx_pin,         // 串口接收引脚
+    // 输出：16位数据 + 有效标志
+    output reg [15:0]   data_out,       // 解析完成的16位数据输出
+    output reg          data_valid,     // 数据有效标志（1拍高）
+    output              rx_busy         // 接收忙信号(透传uart_rx)
+);
+
+// 16位数据临时缓存
+reg [15:0]   data_temp;     
+
+// uart_rx接口信号
+wire                  rx_done;         // 接收完成标志(1拍高)
+wire [7:0]            rx_data;         // 接收数据(rx_done有效时稳定)
+
+// 状态机定义（4状态，对应4字节帧）
+reg [3:0]             state;  
+localparam S_IDLE        = 4'b0000; // 空闲：等帧头0xC7
+localparam S_DATA_HIGH   = 4'b0001; // 接收16位数据高8位 [15:8]
+localparam S_DATA_LOW    = 4'b0010; // 接收16位数据低8位 [7:0]
+localparam S_FRAME_TAIL  = 4'b0011; // 接收帧尾0x6D
+
+// rx_done同步+上升沿检测（完全复用原逻辑，消除亚稳态）
+reg                   rx_done_sync1;   
+reg                   rx_done_sync2;   
+reg                   rx_done_sync3;   
+wire                  rx_done_pulse;   
+
+// 三级同步打拍
+always@(posedge clk or negedge rst_n) begin 
+    if(!rst_n) begin                        
+        rx_done_sync1 <= 1'b0;
+        rx_done_sync2 <= 1'b0;
+        rx_done_sync3 <= 1'b0;
+    end else begin                          
+        rx_done_sync1 <= rx_done;
+        rx_done_sync2 <= rx_done_sync1;
+        rx_done_sync3 <= rx_done_sync2;
+    end
+end
+// 上升沿检测
+assign rx_done_pulse = rx_done_sync2 & ~rx_done_sync3;
+
+// 超时计数器（完全复用原逻辑）
+reg [19:0]            timeout_cnt;
+
+// 例化uart_rx模块（40MHz版本）
+uart_rx
+#(
+    .UART_BPS(UART_BPS),
+    .CLK_FREQ(CLK_FREQ)
+)uart_rx_inst(
+    .sys_clk    (clk),
+    .sys_rst_n  (rst_n),
+    .rx         (rx_pin),
+    .po_data    (rx_data),
+    .po_flag    (rx_done),
+    .rx_busy    (rx_busy)
+);
+
+// 超时计数器逻辑（完全复用原逻辑）
+always@(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        timeout_cnt <= 20'd0;
+    end else if(state == S_IDLE) begin
+        timeout_cnt <= 20'd0;
+    end else begin
+        if(timeout_cnt >= TIMEOUT_CNT) begin
+            timeout_cnt <= 20'd0;
+        end else begin
+            timeout_cnt <= timeout_cnt + 1'b1;
+        end
+    end
+end
+
+// 主状态机：解析4字节协议帧（完全复用原逻辑结构）
+always@(posedge clk or negedge rst_n) begin 
+    if(!rst_n) begin
+        // 复位初始化
+        state               <= S_IDLE;
+        data_temp           <= 16'd0;
+        data_out            <= 16'd0;
+        data_valid          <= 1'b0;
+    end else begin
+        // 默认清零有效标志（保证1拍有效）
+        data_valid <= 1'b0;
+        
+        // 超时处理：回到空闲，清空缓存
+        if(state != S_IDLE && timeout_cnt >= TIMEOUT_CNT) begin
+            state               <= S_IDLE;
+            data_temp           <= 16'd0;
+        end else begin
+            // 仅接收完成脉冲触发状态切换
+            case(state)
+                S_IDLE: begin 
+                    if(rx_done_pulse) begin
+                        if(rx_data == 8'hC7) begin // 检测帧头0xC7
+                            state       <= S_DATA_HIGH;
+                            data_temp   <= 16'd0; // 清空临时数据
+                        end
+                    end
+                end
+
+                S_DATA_HIGH: begin // 接收16位数据高8位
+                    if(rx_done_pulse) begin
+                        data_temp[15:8] <= rx_data;
+                        state           <= S_DATA_LOW;
+                    end
+                end
+
+                S_DATA_LOW: begin // 接收16位数据低8位
+                    if(rx_done_pulse) begin
+                        data_temp[7:0]  <= rx_data;
+                        state           <= S_FRAME_TAIL;
+                    end
+                end
+
+                S_FRAME_TAIL: begin // 校验帧尾0x6D
+                    if(rx_done_pulse) begin
+                        // 帧尾正确：锁存数据，输出有效标志
+                        if(rx_data == 8'h6D) begin 
+                            data_out    <= data_temp;
+                            data_valid  <= 1'b1; 
+                        end
+                        // 无论是否正确，回到空闲态
+                        state       <= S_IDLE;
+                        data_temp   <= 16'd0;
+                    end
+                end
+
+                default: begin // 异常复位
+                    state       <= S_IDLE;
+                    data_temp   <= 16'd0;
+                end
+            endcase
+        end
+    end
+end
+
+endmodule

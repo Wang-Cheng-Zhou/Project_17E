@@ -1,0 +1,22 @@
+# Quartus II / ModelSim build outputs
+db/
+incremental_db/
+output_files/
+simulation/
+greybox_tmp/
+
+# Generated / tool artifacts
+*.stp
+*.rpt
+*.qws
+*.summary
+*.smsg
+*.done
+*.sof
+*.pof
+*.jdi
+*.sld
+*.qdf
+*.pin
+*.qarlog
+PLLJ_PLLSPE_INFO.txt

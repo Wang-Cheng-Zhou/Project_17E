@@ -1,0 +1,144 @@
+`timescale 1ns / 1ps
+//-----------------------------------------------------------------------------
+// 模块名称：tb_aic_top
+// 功能：自适应干扰对消系统仿真测试台
+// 信号：80kHz有用信号+85kHz干扰信号，验证滤波效果
+// 适配：200MHz系统时钟 + 20000深度RAM移相模块 + 2500采样点（80kHz）
+//-----------------------------------------------------------------------------
+module tb_aic_top();
+
+// 输入信号
+reg         key_rst_n;        // 复位信号
+reg         inclk0_sig;       // 50MHz时钟
+
+// 时钟输出
+wire        adc_clk_b,adc_clk_d,dac_clk;
+
+// 数据信号
+wire signed [11:0] dac_a;     // 12位有符号输出
+reg  signed [11:0] adc_b;     // 干扰信号输入
+wire signed [11:0] adc_d;     // 延迟混合信号输入
+
+// 仿真辅助信号
+real        time_real;        // 时间基准
+wire signed [11:0] sig_A;     // 纯净有用信号（80kHz）
+wire signed [11:0] mix_signal; // 混合信号（80kHz+85kHz）
+integer i;                    // RAM初始化变量
+
+// 适配80kHz信号的通道延迟周期（200MHz时钟下，2200周期≈11us延迟）
+parameter DELAY_CYCLE = 15'd2200; // 扩展为15位，匹配RAM地址位宽
+
+// 调试观测信号（匹配新模块结构）
+wire [15:0] sig_period_point = top_inst.SIG_PERIOD_POINT; // 观测2500赋值是否正确
+wire [14:0] phase_ctrl = top_inst.hillside_phase_controller_inst.phase_ctrl; // 15位相位控制字
+wire [23:0] avg_power  = top_inst.interf_cancel_power_calc_inst.avg_power;
+wire signed [11:0] phase_b = top_inst.phase_b;
+wire signed [11:0] dout_e  = top_inst.interf_cancel_power_calc_inst.dout_e;
+
+//-----------------------------------------------------------------------------
+// 50MHz时钟生成（周期20ns）
+//-----------------------------------------------------------------------------
+initial begin
+    inclk0_sig = 1'b0;
+    forever #10 inclk0_sig = ~inclk0_sig;
+end
+
+//-----------------------------------------------------------------------------
+// 复位信号生成
+//-----------------------------------------------------------------------------
+initial begin
+    key_rst_n = 1'b0;
+    #200;       // 200ns复位时长，覆盖PLL稳定时间
+    key_rst_n = 1'b1;
+end
+
+//-----------------------------------------------------------------------------
+// 时间基准计数器（200MHz时钟同步，步长5ns）
+//-----------------------------------------------------------------------------
+always @(posedge adc_clk_d or negedge key_rst_n) begin
+    if(!key_rst_n)
+        time_real <= 0.0;
+    else
+        time_real <= time_real + 5e-9; // 匹配200MHz时钟周期（5ns）
+end
+
+//-----------------------------------------------------------------------------
+// 正弦波信号生成（核心修改：80kHz/85kHz）
+//-----------------------------------------------------------------------------
+// 80kHz纯净有用信号A（幅值500，12位有符号）
+assign sig_A = $rtoi(500.0 * $sin(2.0 * 3.1415926535 * 80000.0 * time_real));
+
+// 85kHz干扰信号B（幅值500，12位有符号，200MHz时钟同步）
+always @(posedge adc_clk_d or negedge key_rst_n) begin
+    if(!key_rst_n)
+        adc_b <= 12'sd0;
+    else
+        adc_b <= $rtoi(500.0 * $sin(2.0 * 3.1415926535 * 85000.0 * time_real));
+end
+
+// 混合信号 = 80kHz有用信号 + 85kHz干扰信号
+assign mix_signal = sig_A + adc_b;
+
+//-----------------------------------------------------------------------------
+// 通道延迟RAM(模拟硬件延迟，适配20000深度)
+//-----------------------------------------------------------------------------
+reg  [14:0] delay_wr_addr;    // 扩展为15位，匹配RAM地址位宽
+reg  [14:0] delay_rd_addr;
+reg  signed [11:0] delay_ram [19999:0]; // 深度20000，匹配移相模块RAM规格
+
+// 写地址自增（环形循环0~19999）
+always @(posedge adc_clk_d or negedge key_rst_n) begin
+    if(!key_rst_n)
+        delay_wr_addr <= 15'd0;
+    else if(delay_wr_addr == 15'd19999) // 匹配20000深度RAM边界
+        delay_wr_addr <= 15'd0;
+    else
+        delay_wr_addr <= delay_wr_addr + 1'b1;
+end
+
+// 环形读地址（适配15位地址）
+always @(*) begin
+    delay_rd_addr = (delay_wr_addr >= DELAY_CYCLE) ?
+                   (delay_wr_addr - DELAY_CYCLE) : (delay_wr_addr + 15'd20000 - DELAY_CYCLE);
+end
+
+// RAM写操作
+always @(posedge adc_clk_d)
+    delay_ram[delay_wr_addr] <= mix_signal;
+
+// 延迟信号输出
+assign adc_d = delay_ram[delay_rd_addr];
+
+//-----------------------------------------------------------------------------
+// 新顶层模块例化（aic_top）
+//-----------------------------------------------------------------------------
+aic_top top_inst(
+    .key_rst_n(key_rst_n), 
+    .inclk0_sig(inclk0_sig),
+    .adc_clk_b(adc_clk_b), 
+    .adc_clk_d(adc_clk_d), 
+    .dac_clk(dac_clk),
+    .adc_b(adc_b), 
+    .adc_d(adc_d), 
+    .dac_a(dac_a)
+);
+
+//-----------------------------------------------------------------------------
+// 仿真时长设置（500ms，足够观测80kHz信号收敛过程）
+//-----------------------------------------------------------------------------
+initial begin
+    #500_000_000;
+    $stop;
+end
+
+//-----------------------------------------------------------------------------
+// RAM初始化（适配20000深度）
+//-----------------------------------------------------------------------------
+initial begin
+    for(i=0;i<20000;i=i+1) begin
+        top_inst.ram_based_phase_delay_inst.ram[i] = 12'sd0; // 移相模块RAM初始化
+        delay_ram[i] = 12'sd0;                               // 延迟RAM初始化
+    end
+end
+
+endmodule

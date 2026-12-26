@@ -1,0 +1,84 @@
+`timescale 1ns / 1ps
+
+// 仿真测试平台
+module tb_fixed_phase_delay_d();
+
+// 仿真信号定义
+reg                 clk;        // 40MHz时钟
+reg                 rst_n;      // 复位
+reg                 key_in;     // 按键输入
+reg  signed [11:0]  din;        // 数据输入
+wire signed [11:0]  dout;       // 延迟输出
+
+// 内部信号（用于观察）
+wire [11:0] phase_ctrl;         
+wire        key_flag;           
+wire        key_state;          
+
+// 例化待测模块
+fixed_phase_delay_d u_fixed_phase_delay_d(
+    .clk        (clk        ),
+    .rst_n      (rst_n      ),
+    .key_in     (key_in     ),
+    .din        (din        ),
+    .dout       (dout       )
+);
+
+// 提取内部信号用于仿真观察
+assign phase_ctrl = u_fixed_phase_delay_d.phase_ctrl;
+assign key_flag   = u_fixed_phase_delay_d.key_flag;
+assign key_state  = u_fixed_phase_delay_d.key_state;
+
+// 1. 生成40MHz系统时钟 (周期25ns)
+initial begin
+    clk = 1'b0;
+    forever #12.5 clk = ~clk; 
+end
+
+// 2. 仿真激励：复位 + 按键模拟 + 数据输入
+initial begin
+    // 初始化信号
+    rst_n  = 1'b0;
+    key_in = 1'b1;   // 按键默认释放（高电平）
+    din    = 12'sd100; // 输入固定数据，方便观察延迟
+    
+    // 复位保持100ns
+    #100;
+    rst_n = 1'b1;
+    
+    // 等待复位完成，稳定100us
+    #100_000;
+    
+    // ==================== 第一次按键按下 ====================
+    press_key(); 
+    #50_000_000;  // 间隔50ms
+    
+    // ==================== 第二次按键按下 ====================
+    press_key();
+    #50_000_000;
+    
+    // ==================== 第三次按键按下 ====================
+    press_key();
+    #50_000_000;
+    
+    // 仿真结束
+    #100_000;
+    $stop;
+end
+
+// 3. 封装按键任务：模拟 按下(低电平) -> 保持25ms(消抖) -> 释放(高电平)
+task press_key();
+begin
+    key_in = 1'b0;   // 按键按下（低电平有效）
+    #25_000_000;     // 保持25ms > 20ms消抖时间
+    key_in = 1'b1;   // 按键释放
+    #30_000_000;     // 释放后保持30ms
+end
+endtask
+
+// 4. 仿真监控：打印相位控制字变化
+always @(phase_ctrl) begin
+    $display("时间：%t ns | 相位控制字更新为：%d", $time, phase_ctrl);
+end
+
+endmodule

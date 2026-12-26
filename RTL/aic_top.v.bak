@@ -1,0 +1,98 @@
+`timescale 1ns / 1ps
+//-----------------------------------------------------------------------------
+// 模块名称：aic_top
+// 功能：自适应干扰对消系统顶层
+// 架构：50MHz→PLL→200MHz，集成移相/抵消/功率/自适应全模块
+// 核心适配：
+//  1. 时钟：PLL输出200MHz系统时钟，与所有子模块时钟域同步
+//  2. 位宽：相位控制字15位（匹配RAM移相模块），SIG_PERIOD_POINT=2500（对应80kHz信号）
+//  3. 接口：12位有符号ADC输入/ DAC输出，全系统低电平异步复位
+//-----------------------------------------------------------------------------
+module aic_top  // 核心重命名：adaptive_interference_cancellation_top → aic_top
+(
+    // 时钟复位端口
+    input  wire         key_rst_n,    // 外部按键复位(低有效)
+    input  wire         inclk0_sig,   // 50MHz输入时钟
+
+    // ADC/DAC时钟输出（200MHz分频/同步，根据实际硬件调整）
+    output wire         adc_clk_b,    // ADC_B采样时钟（同步200MHz系统时钟）
+    output wire         adc_clk_d,    // ADC_D采样时钟（同步200MHz系统时钟）
+    output wire         dac_clk,      // DAC输出时钟（同步200MHz系统时钟）
+
+    // ADC数据输入(12位有符号)
+    input  wire signed [11:0] adc_b,  // 原始干扰信号B
+    input  wire signed [11:0] adc_d,  // 混合信号(A+B)
+
+    // DAC数据输出(12位有符号)
+    output wire signed [11:0] dac_a   // 纯净信号输出
+);
+
+//==================== 内部信号定义（严格匹配子模块位宽）====================
+wire        sys_clk;        // 200MHz系统时钟（PLL输出）
+wire        pll_areset;     // PLL高电平复位（按键复位取反）
+wire signed [11:0] phase_b; // 移相后干扰信号（12位有符号，来自ram_based_phase_delay）
+wire [23:0] avg_power;      // 平均功率（24位无符号，来自interf_cancel_power_calc）
+wire [14:0] phase_ctrl;     // 相位控制字（15位，修正原12位错误，匹配RAM移相模块）
+wire signed [11:0] pure_signal; // 纯净信号（12位有符号，来自interf_cancel_power_calc）
+// 信号周期采样点数：2500（200MHz/80kHz=2500，对应80kHz信号一个周期）
+wire [15:0] SIG_PERIOD_POINT = 16'd2500;  
+
+//==================== 复位逻辑（统一低电平复位）====================
+// PLL复位为高电平有效，按键复位为低电平有效，需取反适配
+assign pll_areset = ~key_rst_n;
+// 系统复位：直接复用按键复位（低电平有效，与所有子模块复位接口匹配）
+wire sys_rst_n = key_rst_n;
+
+//==================== PLL时钟例化（输出200MHz系统时钟）====================
+// 注：PLL IP核需在Quartus中配置为“输入50MHz，输出200MHz（c1）”
+pll pll_inst 
+(
+    .areset ( pll_areset ),  // PLL高电平复位
+    .inclk0 ( inclk0_sig  ), // 50MHz输入时钟
+    .c0     ( ),             // 预留时钟输出（可接其他外设）
+    .c1     ( sys_clk     )  // 200MHz系统时钟（核心时钟）
+);
+
+//==================== 时钟分配（ADC/DAC时钟同步200MHz系统时钟）====================
+// 说明：若ADC/DAC仅支持100MHz，需在PLL中新增100MHz输出（c2），此处暂同步200MHz
+assign adc_clk_b = sys_clk;
+assign adc_clk_d = sys_clk;
+assign dac_clk   = sys_clk;
+
+//==================== 子模块例化（修正模块名、位宽、接口）====================
+// 1. 相位延迟RAM模块（原phase_shift_ram改为ram_based_phase_delay）
+ram_based_phase_delay ram_based_phase_delay_inst
+(
+    .clk        ( sys_clk   ),        // 200MHz系统时钟
+    .rst_n      ( sys_rst_n ),        // 低电平异步复位
+    .din        ( adc_b     ),        // 原始干扰信号B（12位有符号）
+    .phase_ctrl ( phase_ctrl),        // 15位相位控制字（修正原12位错误）
+    .dout       ( phase_b   )         // 移相后干扰信号（12位有符号）
+);
+
+// 2. 干扰抵消&功率计算模块（原sub_power_calc改为interf_cancel_power_calc）
+interf_cancel_power_calc interf_cancel_power_calc_inst
+(
+    .clk                ( sys_clk           ),        // 200MHz系统时钟
+    .rst_n              ( sys_rst_n         ),        // 低电平异步复位
+    .SIG_PERIOD_POINT   ( SIG_PERIOD_POINT  ),        // 16位采样点数（2500）
+    .din_d              ( adc_d             ),        // 混合信号(A+B)（12位有符号）
+    .din_b              ( phase_b           ),        // 移相后干扰信号（12位有符号）
+    .dout_e             ( pure_signal       ),        // 纯净信号（12位有符号）
+    .avg_power          ( avg_power         )         // 平均功率（24位无符号）
+);
+
+// 3. 自适应相位控制模块（原adaptive_ctrl改为hillside_phase_controller）
+hillside_phase_controller hillside_phase_controller_inst
+(
+    .clk                ( sys_clk           ),        // 200MHz系统时钟
+    .rst_n              ( sys_rst_n         ),        // 低电平异步复位
+    .SIG_PERIOD_POINT   ( SIG_PERIOD_POINT  ),        // 16位采样点数（2500）
+    .avg_power          ( avg_power         ),        // 平均功率（24位无符号）
+    .phase_ctrl         ( phase_ctrl        )         // 15位相位控制字（输出到RAM移相模块）
+);
+
+//==================== 最终信号输出（DAC输出纯净信号）====================
+assign dac_a = pure_signal;  
+
+endmodule

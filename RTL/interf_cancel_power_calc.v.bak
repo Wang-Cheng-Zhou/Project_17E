@@ -1,0 +1,151 @@
+`timescale 1ns / 1ps
+//-----------------------------------------------------------------------------
+// 模块名称：interf_cancel_power_calc
+// 功能：干扰信号抵消 + 输出限幅 + 信号功率平方计算 + 周期滑动平均
+// 时钟：200MHz（5ns周期）
+// 适配：200MHz系统时钟 + 20000深度RAM移相模块
+// 覆盖频段：10kHz~100kHz信号（对应采样点数20000~2000点）
+// 核心特性：
+// 1. 12位有符号信号限幅，避免溢出
+// 2. 42位宽累加器，支持20000点功率累加无溢出
+// 3. 动态适配任意16位配置的信号周期采样点数
+// 4. 适配Quartus 15.0 + Altera/Intel FPGA（M9K块RAM）
+// 5. 兼容原始乘法器IP核接口（仅clock/dataa/result，自乘实现平方）
+//-----------------------------------------------------------------------------
+module interf_cancel_power_calc
+(
+    input  wire                 clk,                // 系统时钟 200MHz
+    input  wire                 rst_n,              // 低电平异步复位（复位有效时输出置0、累加器清零）
+    input  wire [15:0]          SIG_PERIOD_POINT,   // 输入：16位信号周期采样点数（可配置，如10kHz=20000，40kHz=5000）
+    input  wire signed [11:0]   din_d,              // 输入：混合信号(A+B)，12位有符号
+    input  wire signed [11:0]   din_b,              // 输入：移相后的干扰信号B，12位有符号（来自20000深度RAM）
+    output wire signed [11:0]   dout_e,             // 输出：干扰抵消后的纯净信号A，12位有符号
+    output reg  [23:0]          avg_power           // 输出：信号平均功率，24位无符号（范围0~(2047)^2=4194303）
+);
+
+// ==================== 内部寄存器/线网定义 ====================
+reg  [15:0] acc_cnt;              // 累加计数终点 = SIG_PERIOD_POINT - 1（16位，适配最大65535点）
+reg  [15:0] cnt;                  // 功率累加计数器（16位，0~acc_cnt循环）
+reg  [23:0] pow_temp;             // 功率中间值（无符号，存储12位信号平方结果）
+reg  [41:0] acc_reg;              // 功率累加寄存器（42位：24bit功率×20000点=40.9bit，留1.1bit余量防溢出）
+wire        acc_done;             // 周期累加完成标志（cnt == acc_cnt时置1）
+wire signed [23:0] mult_out;      // 乘法器输出（12位自乘=24位有符号）
+reg  signed [11:0] din_d_reg;     // 混合信号同步寄存器（消除亚稳态）
+reg  signed [11:0] din_b_reg;     // 干扰信号同步寄存器（消除亚稳态）
+reg  signed [12:0] sub_result;    // 减法运算中间值（13位，避免12位相减溢出）
+reg  signed [11:0] dout_e_reg;    // 限幅输出寄存器（12位有符号，-2048~2047）
+reg  [23:0] mult_out_reg;         // 乘法器输出同步寄存器（24位无符号）
+
+//--------------------------- 动态计算累加计数终点 ---------------------------
+// 功能：将配置的采样点数转换为计数器终点（0~acc_cnt为一个信号周期）
+// 默认值：19999（对应10kHz信号，200MHz/10kHz=20000点）
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        acc_cnt <= 16'd19999;  // 复位默认值：适配10kHz信号
+    end else begin
+        acc_cnt <= SIG_PERIOD_POINT - 1'd1;  // 动态适配配置的采样点数
+    end
+end
+
+//--------------------------- 输入信号同步打拍 ---------------------------
+// 功能：200MHz高频下消除亚稳态，保证输入数据与时钟同步
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        din_d_reg <= 12'sd0;
+        din_b_reg <= 12'sd0;
+    end else begin
+        din_d_reg <= din_d;
+        din_b_reg <= din_b;
+    end
+end
+
+//--------------------------- 干扰抵消 + 输出限幅 ---------------------------
+// 核心逻辑：混合信号 - 移相干扰信号 = 纯净信号，12位有符号限幅防止溢出
+assign dout_e = dout_e_reg;  // 输出寄存器赋值
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        sub_result <= 13'sd0;
+        dout_e_reg <= 12'sd0;
+    end else begin
+        // 13位中间值计算，避免12位相减溢出（如-2048 - 2047 = -4095，需13位存储）
+        sub_result <= din_d_reg - din_b_reg;
+        
+        // 12位有符号数范围：-2048（12'h800） ~ 2047（12'h7FF）
+        if(sub_result > 13'sd2047) begin      
+            dout_e_reg <= 12'sd2047;  // 上溢限幅
+        end else if(sub_result < -13'sd2048) begin 
+            dout_e_reg <= -12'sd2048; // 下溢限幅
+        end else begin                              
+            dout_e_reg <= sub_result[11:0];  // 正常范围，取低12位
+        end
+    end
+end
+
+//--------------------------- 信号功率平方计算（保留原始乘法器IP核） ---------------------------
+// 乘法器IP核接口：仅clock/dataa/result，通过dataa自乘实现平方运算
+// 注意：需确保乘法器IP核内部配置为12位输入自乘，输出24位结果
+mult mult_inst (
+    .clock ( clk ),       // 同步时钟：200MHz（替换原始clock_sig为系统clk）
+    .dataa ( dout_e ),    // 输入：抵消后的纯净信号（12位有符号，自乘实现平方）
+    .result ( mult_out )  // 输出：信号平方结果（24位有符号）
+);
+
+// 乘法器输出同步（200MHz下增加一级寄存器，优化时序收敛）
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        mult_out_reg <= 24'd0;
+    end else begin
+        mult_out_reg <= mult_out[23:0];  // 取乘法器全位宽输出
+    end
+end
+
+//--------------------------- 有符号功率转无符号 ---------------------------
+// 功能：功率为非负值，将24位有符号平方结果转为无符号
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        pow_temp <= 24'd0;
+    end else begin
+        pow_temp <= $unsigned(mult_out_reg);  // 无符号转换
+    end
+end
+
+//--------------------------- 周期累加计数器 ---------------------------
+// 功能：0~acc_cnt循环计数，一个周期对应一个信号周期的功率累加
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        cnt <= 16'd0;
+    end else if(acc_done) begin  // 累加完成，计数器清零
+        cnt <= 16'd0;
+    end else begin               // 未完成，计数器自增
+        cnt <= cnt + 1'b1;
+    end
+end
+
+// 累加完成标志：计数器到达配置的采样点数终点
+assign acc_done = (cnt == acc_cnt); 
+
+//--------------------------- 功率累加运算 ---------------------------
+// 功能：累加一个信号周期内的所有功率值，42位宽保证20000点累加无溢出
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        acc_reg <= 42'd0;  // 复位清零
+    end else if(acc_done) begin  // 一个周期累加完成，清零准备下一轮
+        acc_reg <= 42'd0;
+    end else begin               // 未完成，累加当前功率值
+        // 24位功率值补18个0，扩展为42位后累加，避免位宽不匹配
+        acc_reg <= acc_reg + {18'd0, pow_temp};
+    end
+end
+
+//--------------------------- 平均功率计算与输出 ---------------------------
+// 功能：累加完成后计算平均功率（右移14位近似除法，适配20000点平均）
+// 精度说明：log2(20000)≈14.28，右移14位≈除以16384，接近20000点平均；若需精准值，替换为除法器IP
+always @(posedge clk or negedge rst_n) begin
+    if(!rst_n) begin
+        avg_power <= 24'd0;  // 复位输出0
+    end else if(acc_done) begin  // 累加完成，计算平均功率
+        avg_power <= acc_reg[41:14];  // 42位累加器右移14位，取高24位作为平均功率
+    end
+end
+
+endmodule
